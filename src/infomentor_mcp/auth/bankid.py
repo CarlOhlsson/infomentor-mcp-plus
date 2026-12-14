@@ -179,4 +179,6 @@ class StockholmBankId:
             raise InfoMentorError(
                 "New session did not pass the read-only Hub verification."
             ) from None
-        return AuthSession.from_client(self.client)
+        session = AuthSession.from_client(self.client)
+        session.auth_method = "bankid"
+        return session

@@ -11,6 +11,13 @@ import keyring.errors
 
 SERVICE_NAME = "infomentor-mcp"
 
+try:
+    from keyring.backends.Windows import pywintypes
+except ImportError:
+    KEYRING_ERRORS = (keyring.errors.KeyringError,)
+else:
+    KEYRING_ERRORS = (keyring.errors.KeyringError, pywintypes.error)
+
 
 class SecretStore:
     """Unlocked persistence; callers coordinate through the shared session lock."""
@@ -22,7 +29,7 @@ class SecretStore:
     def read(self) -> str | None:
         try:
             text = keyring.get_password(SERVICE_NAME, self.account)
-        except keyring.errors.KeyringError:
+        except KEYRING_ERRORS:
             text = None
         if text is not None:
             return text
@@ -34,7 +41,7 @@ class SecretStore:
     def write(self, text: str) -> None:
         try:
             keyring.set_password(SERVICE_NAME, self.account, text)
-        except keyring.errors.KeyringError:
+        except KEYRING_ERRORS:
             pass
         else:
             self.path.unlink(missing_ok=True)
@@ -58,7 +65,7 @@ class SecretStore:
             keyring.delete_password(SERVICE_NAME, self.account)
         except keyring.errors.PasswordDeleteError:
             pass
-        except keyring.errors.KeyringError:
+        except KEYRING_ERRORS:
             if strict and not self.path.exists():
                 raise
         self.path.unlink(missing_ok=True)

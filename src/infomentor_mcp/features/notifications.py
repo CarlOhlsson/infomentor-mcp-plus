@@ -17,6 +17,10 @@ class Notifications:
         """Shared server IDs merged with independent per-child states, newest first."""
         return self.hub.run(lambda: self._items(child_ids))
 
+    def read_selected(self, child_id: str) -> list[Notification]:
+        """Read notifications for the currently selected child without changing their state."""
+        return self._read_selected(child_id, {})
+
     def _items(self, child_ids) -> list[Notification]:
         items: dict[str, Notification] = {}
         # Hub's upstream pupil identities differ from switcher IDs; remember which

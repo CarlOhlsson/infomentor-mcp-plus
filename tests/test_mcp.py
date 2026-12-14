@@ -12,6 +12,7 @@ CALENDAR = "/calendarv2/calendarv2/getentries"
 WEEKS = "/TimeRegistration/TimeRegistration/GetTimeRegistrations/"
 TIMETABLE = "/timetable/timetable/gettimetablelist"
 NOTIFICATIONS = "/NotificationApp/NotificationApp/GetNotifications"
+MESSAGE = "/Message/Message/GetMessage"
 WEEK = {"start_date": "2026-10-19", "end_date": "2026-10-23"}
 
 
@@ -29,17 +30,20 @@ def test_server_registers_only_verified_data_tools() -> None:
 
     assert {tool.name for tool in tools} == {
         "auth_status", "auth_start", "auth_progress", "auth_cancel", "auth_revoke",
-        "auth_wait", "get_news", "get_attachments", "get_calendar", "get_notifications",
-        "get_childcare_schedule", "list_children", "set_childcare_schedule",
+        "auth_wait", "get_news", "get_attachments", "get_learnlog", "get_calendar",
+        "get_notifications", "get_message", "get_childcare_schedule", "list_children",
+        "set_childcare_schedule",
         "set_childcare_comment", "get_timetable", "sync_changes", "get_changes", "ack_changes",
     }
     by_name = {tool.name: tool for tool in tools}
     assert by_name["get_news"].input_schema["properties"]["include_attachments"]["default"]
+    assert by_name["get_learnlog"].input_schema["properties"]["include_attachments"]["default"]
     childcare = by_name["get_childcare_schedule"]
     assert childcare.input_schema["properties"]["include_comments"]["default"]
     assert not childcare.annotations.read_only_hint
-    for name in ("get_calendar", "get_timetable", "get_notifications"):
+    for name in ("get_calendar", "get_timetable", "get_notifications", "get_learnlog"):
         assert by_name[name].annotations.read_only_hint
+    assert not by_name["get_message"].annotations.read_only_hint
 
 
 def test_list_children_and_news_return_structured_data(fake_hub, server):
@@ -71,6 +75,68 @@ def test_notifications_tool_paginates(fake_hub, server):
     invalid = call(server, "get_notifications", {"limit": 0})
     assert invalid["error"]["code"] == "invalid_pagination"
     assert fake_hub.read_by(NOTIFICATIONS) == ["first"]
+
+
+def test_get_message_reads_only_target_referenced_by_child_notification(fake_hub, server):
+    fake_hub.route(NOTIFICATIONS, lambda request, child: {"notifications": [{
+        "id": 900, "appType": "Message", "url": "/#/message/show/13713280",
+        "pupilIM2Id": 101 if child == "first" else 102,
+        "pupilSourceId": f"upstream-{child}", "currentlySelectedPupil": True,
+    }]})
+    fake_hub.route(MESSAGE, lambda request, child: {
+        "id": 13713280, "messageSubject": "Hello", "messageBody": "<b>Rich</b>",
+        "messageBodyPlainText": "Plain content", "timeSent": "2026-10-22T10:00:00",
+        "sentUser": {"displayName": "Teacher"}, "messageContextTypeTitle": "Message",
+    })
+
+    result = call(server, "get_message", {
+        "child_id": "first", "notification_id": "900",
+    })["message"]
+
+    assert result["child_id"] == "first"
+    assert result["notification_id"] == "900"
+    assert result["id"] == "13713280"
+    assert result["body"] == "Plain content"
+    assert "<b>" not in result["body"]
+    assert result["sender"] == "Teacher"
+    assert fake_hub.read_by(NOTIFICATIONS) == ["first"]
+    assert fake_hub.read_by(MESSAGE) == ["first"]
+    assert fake_hub.selected == "second"
+    request = fake_hub.requests(MESSAGE)[0]
+    assert request.content == b'{"id":13713280}'
+
+
+@pytest.mark.parametrize("notification", [
+    {"id": 900, "appType": "News", "url": "/#/communication/news/123"},
+    {"id": 900, "appType": "Message", "url": "https://evil.example/#/message/show/13713280"},
+])
+def test_get_message_rejects_non_message_or_unsafe_reference(fake_hub, server, notification):
+    fake_hub.route(NOTIFICATIONS, lambda request, child: {"notifications": [{
+        **notification, "pupilIM2Id": 101, "pupilSourceId": "upstream-first",
+        "currentlySelectedPupil": True,
+    }]})
+    result = call(server, "get_message", {"child_id": "first", "notification_id": "900"})
+    assert result["error"]["code"] in {"message_not_found", "unsupported_notification"}
+    assert not fake_hub.requests(MESSAGE)
+    assert fake_hub.selected == "second"
+
+
+def test_get_message_rejects_invalid_id_and_mismatched_message_response(fake_hub, server):
+    invalid = call(server, "get_message", {"child_id": "first", "notification_id": "not-an-id"})
+    assert invalid["error"]["code"] == "invalid_input"
+    assert not fake_hub.httpx_mock.get_requests()
+
+    fake_hub.route(NOTIFICATIONS, lambda request, child: {"notifications": [{
+        "id": 900, "appType": "Message", "url": "/#/message/show/13713280",
+        "pupilIM2Id": 101, "pupilSourceId": "upstream-first",
+        "currentlySelectedPupil": True,
+    }]})
+    fake_hub.route(MESSAGE, lambda request, child: {
+        "id": 13713281, "messageBodyPlainText": "secret unrelated body",
+    })
+    result = call(server, "get_message", {"child_id": "first", "notification_id": "900"})
+    assert result["error"]["code"] == "infomentor_request_failed"
+    assert "secret unrelated body" not in str(result)
 
 
 def test_calendar_tool_paginates_in_stockholm_time(fake_hub, server):

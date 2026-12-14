@@ -20,6 +20,8 @@ from infomentor_mcp.changes.tracker import ChangeTracker
 from infomentor_mcp.errors import InfoMentorError, InvalidInput, MobileFlowError
 from infomentor_mcp.features.calendar import Calendar
 from infomentor_mcp.features.childcare import Childcare, ChildcareWriter
+from infomentor_mcp.features.learnlog import LearnLog
+from infomentor_mcp.features.messages import Messages
 from infomentor_mcp.features.news import News
 from infomentor_mcp.features.notifications import Notifications
 from infomentor_mcp.features.timetable import Timetable
@@ -147,6 +149,22 @@ class InfoMentorService:
         return {"items": items, **page.bounds}
 
     @Response.guarded
+    def learnlog(
+        self, child_ids: list[str] | None = None, page_number: int = 1, page_size: int = 20,
+        include_attachments: bool = True,
+    ) -> dict:
+        with self.hub() as hub:
+            items = LearnLog(hub).items(
+                child_ids, page_number=page_number, page_size=page_size,
+                include_attachments=include_attachments,
+            )
+        return {
+            "items": items,
+            "page_number": page_number,
+            "page_size": page_size,
+        }
+
+    @Response.guarded
     def attachment(self, child_id: str, news_id: str, attachment_id: str) -> dict:
         with self.attachment_queue, self.hub() as hub:
             return {"attachment": News(hub).attachment(child_id, news_id, attachment_id)}
@@ -196,6 +214,11 @@ class InfoMentorService:
         with self.hub() as hub:
             items = Notifications(hub).items(child_ids)
         return {"items": page.slice(items), **page.bounds}
+
+    @Response.guarded
+    def message(self, child_id: str, notification_id: str) -> dict:
+        with self.hub() as hub:
+            return {"message": Messages(hub).from_notification(child_id, notification_id)}
 
     @Response.guarded
     def set_childcare_schedule(

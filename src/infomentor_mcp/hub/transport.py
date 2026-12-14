@@ -14,7 +14,8 @@ from infomentor_mcp.storage.session import AuthSession
 
 HUB_ORIGIN = "https://hub.infomentor.se"
 ALLOWED_EXACT_HOSTS = {
-    "infomentor.se", "hub.infomentor.se", "sso.infomentor.se", "im.infomentor.se"
+    "infomentor.se", "hub.infomentor.se", "home.infomentor.se", "sso.infomentor.se",
+    "im.infomentor.se", "idp.infomentor.net",
 }
 ALLOWED_STOCKHOLM_SUFFIX = ".stockholm.se"
 USER_AGENT_HEADERS = {"User-Agent": "infomentor-mcp/0.0.1", "Accept": "*/*"}
@@ -46,6 +47,7 @@ class HubTransport:
     def __init__(self, session: AuthSession | None = None) -> None:
         self.client: httpx.Client | None = None
         self.mobile_binding: str | None = None
+        self.auth_method: str | None = None
         self.reset(session or AuthSession())
 
     def __enter__(self) -> HubTransport:
@@ -63,6 +65,7 @@ class HubTransport:
         )
         session.apply_to(self.client)
         self.mobile_binding = session.mobile_binding
+        self.auth_method = session.auth_method
         if previous is not None:
             previous.close()
 
@@ -77,11 +80,13 @@ class HubTransport:
         return (
             jar(session.cookies) == jar(self.client.cookies.jar)
             and session.mobile_binding == self.mobile_binding
+            and session.auth_method == self.auth_method
         )
 
     def session(self) -> AuthSession:
         session = AuthSession.from_client(self.client)
         session.mobile_binding = self.mobile_binding
+        session.auth_method = self.auth_method
         return session
 
     @contextmanager
@@ -114,6 +119,41 @@ class HubTransport:
         response = self.client.post(
             f"{HUB_ORIGIN}{path}",
             **({"data": payload} if form else {"json": payload}),
+            headers={
+                "Accept": "application/json, text/javascript, */*; q=0.01",
+                "X-Requested-With": "XMLHttpRequest",
+            },
+        )
+        if response.is_redirect:
+            location = response.headers.get("location", "")
+            redirect = urlparse(urljoin(str(response.url), location))
+            raise AuthenticationExpiredError(
+                "InfoMentor session verification was redirected "
+                f"(HTTP {response.status_code}, host: {redirect.hostname or 'missing'}, "
+                f"path: {redirect.path or '/'}).",
+                http_status=response.status_code,
+            )
+        if response.status_code == 403:
+            raise InfoMentorError(
+                "InfoMentor denied access (HTTP 403); no automatic renewal attempted."
+            )
+        if response.status_code == 401:
+            raise AuthenticationExpiredError(
+                "InfoMentor session has expired; run auth login again.",
+                http_status=401,
+            )
+        response.raise_for_status()
+        if not response.content.strip():
+            raise AuthenticationExpiredError(
+                "InfoMentor returned an empty successful response.",
+                http_status=response.status_code,
+            )
+        return response
+
+    def get(self, path: str, *, params: dict[str, object] | None = None) -> httpx.Response:
+        response = self.client.get(
+            f"{HUB_ORIGIN}{path}",
+            params=params,
             headers={
                 "Accept": "application/json, text/javascript, */*; q=0.01",
                 "X-Requested-With": "XMLHttpRequest",

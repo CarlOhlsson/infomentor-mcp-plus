@@ -15,6 +15,7 @@ from infomentor_mcp.errors import InfoMentorError
 from infomentor_mcp.hub.transport import HubTransport, validate_auth_url
 
 SSO_LOGIN_URL = "https://sso.infomentor.se/login.ashx?idp=stockholm_par"
+PASSWORD_LOGIN_URL = "https://infomentor.se/Swedish/Production/mentor/"
 MAX_HOPS = 12
 
 

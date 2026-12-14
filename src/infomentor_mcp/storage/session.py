@@ -34,6 +34,7 @@ class AuthSession(BaseModel):
     cookies: list[StoredCookie] = Field(default_factory=list)
     saved_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     mobile_binding: str | None = None
+    auth_method: str | None = None
 
     @classmethod
     def from_client(cls, client: httpx.Client | httpx.AsyncClient) -> AuthSession:

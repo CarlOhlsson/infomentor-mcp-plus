@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
 import json
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
@@ -16,6 +17,7 @@ from infomentor_mcp.app.service import InfoMentorService
 from infomentor_mcp.auth.discovery import MobileDiscovery
 from infomentor_mcp.auth.measurement import MeasurementLog, SessionLifetimeProbe
 from infomentor_mcp.auth.mobile import MobileAuthorization
+from infomentor_mcp.auth.password import PasswordLogin
 from infomentor_mcp.auth.saml import SamlFlow
 from infomentor_mcp.errors import (
     AuthenticationExpiredError,
@@ -29,6 +31,7 @@ from infomentor_mcp.login.complete import complete_mobile_login
 from infomentor_mcp.login.terminal import TerminalLogin
 from infomentor_mcp.login.web_qr import WebQrOptions
 from infomentor_mcp.storage.lock import SessionLockTimeout
+from infomentor_mcp.storage.login_credentials import LoginCredentialStore
 from infomentor_mcp.storage.session import AuthSession, SessionStore
 
 
@@ -51,15 +54,15 @@ class Cli:
         auth = subparsers.add_parser("auth", help="Manage the authenticated InfoMentor session")
         auth_subparsers = auth.add_subparsers(dest="auth_command", required=True)
         login = auth_subparsers.add_parser(
-            "login", help="Log in with BankID and set up persistent mobile access",
-            description="Log in with BankID, then automatically set up mobile session renewal.",
+            "login", help="Log in with BankID or a username/password",
+            description="Log in with BankID or the Swedish username/password form.",
         )
         login.set_defaults(handler=self.login)
         login.add_argument(
             "--method",
-            choices=("qr", "url", "web-qr"),
+            choices=("qr", "url", "web-qr", "password"),
             default="qr",
-            help="Terminal QR (default), BankID app URL, or temporary animated web QR page",
+            help="BankID QR (default), BankID app URL, web QR, or username/password",
         )
         login.add_argument(
             "--host", default="127.0.0.1", help="Web QR listen IP; 0.0.0.0 for trusted LAN"
@@ -202,33 +205,67 @@ class Cli:
         return 0
 
     def logout(self, args: argparse.Namespace) -> int:
+        credential_error = None
         try:
-            self.store.clear()
+            with self.store.locked():
+                try:
+                    LoginCredentialStore().clear()
+                except InfoMentorError as error:
+                    credential_error = error
+                self.store.clear()
         except SessionLockTimeout as error:
             print(f"Authentication busy: {error}")
             return 1
         print("Local authenticated session removed.")
+        if credential_error is not None:
+            print(f"Saved password sign-in could not be removed: {credential_error}")
+            return 1
         print("Mobile credentials are separate; revoke them with auth mobile-revoke --confirm.")
         return 0
 
     def login(self, args: argparse.Namespace) -> int:
+        if args.method == "password" and args.probe_sso_renewal:
+            self.parser.error("The SSO probe is supported only with --method qr or url.")
         if args.method == "web-qr" and args.probe_sso_renewal:
             self.parser.error("The SSO probe is supported with --method qr or url, not web-qr.")
         try:
+            if args.method == "password":
+                return self._password_login()
             return asyncio.run(
                 self._web_login(args) if args.method == "web-qr" else self._terminal_login(args)
             )
         except KeyboardInterrupt:
-            print("Login cancelled locally; the upstream BankID order may remain until it expires.")
+            if args.method == "password":
+                print("Password login cancelled locally; no new session was saved.")
+            else:
+                print("Login cancelled locally; the upstream BankID order may remain until expiry.")
             return 130
-        except (
-            InfoMentorError, httpx.HTTPError, TimeoutError, OSError, ValueError, SessionLockTimeout
-        ):
+        except InfoMentorError as error:
+            print(f"Authentication failed: {error}")
+            return 1
+        except (httpx.HTTPError, TimeoutError, OSError, ValueError, SessionLockTimeout):
             print("Authentication failed or timed out; credentials and upstream URLs withheld.")
             return 1
-        except Exception:
-            print("Authentication failed unexpectedly; sensitive details withheld.")
+        except Exception as error:
+            print(
+                "Authentication failed unexpectedly "
+                f"({type(error).__module__}.{type(error).__qualname__}); "
+                "sensitive details withheld."
+            )
             return 1
+
+    def _password_login(self) -> int:
+        username = input("InfoMentor username: ").strip()
+        password = getpass.getpass("InfoMentor password: ")
+        try:
+            with self.store.locked():
+                session, child_scope = PasswordLogin().authenticate(username, password)
+                LoginCredentialStore().save_login(username, password, child_scope)
+                self.store.save(session)
+        finally:
+            password = ""
+        print("Username/password login completed; sign-in saved in the OS keyring.")
+        return 0
 
     async def _web_login(self, args: argparse.Namespace) -> int:
         attempt = LoginAttempt(

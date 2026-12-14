@@ -112,6 +112,47 @@ class Attachment(BaseModel):
             attachments.append(attachment)
         return attachments
 
+    @classmethod
+    def list_from_learnlog(cls, learnlog_id: str, raw: object) -> list[Attachment]:
+        """Accept only Hub's own download references for this Lärlogg entry."""
+        attachments = []
+        for item in raw if isinstance(raw, list) else []:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("fileName") if isinstance(item.get("fileName"), str) else None
+            attachment = cls(id=None, name=name, status="invalid_reference")
+            try:
+                file_id = item.get("fileId")
+                if (
+                    isinstance(file_id, bool)
+                    or not isinstance(file_id, (str, int))
+                    or not str(file_id).isascii()
+                    or not str(file_id).isdecimal()
+                ):
+                    raise ValueError("Invalid attachment identity")
+                url = urlsplit(item.get("downloadUrl", ""))
+                query = parse_qs(url.query, strict_parsing=True)
+                prefix = "/Resources/Resource/Download/"
+                resource_id = url.path.removeprefix(prefix)
+                if (
+                    url.scheme not in {"", "https"}
+                    or url.netloc not in {"", "hub.infomentor.se"}
+                    or url.username or url.password or url.fragment
+                    or not url.path.startswith(prefix)
+                    or resource_id != str(file_id)
+                    or query != {
+                        "api": ["IM2"],
+                        "moduleType": ["LearnLogAttachment"],
+                        "connectionId": [learnlog_id],
+                    }
+                ):
+                    raise ValueError("Invalid attachment reference")
+                attachment.id, attachment.status = resource_id, "available"
+            except (TypeError, ValueError, AttributeError):
+                pass
+            attachments.append(attachment)
+        return attachments
+
 
 class NewsItem(BaseModel):
     """A school-news item, retaining its original API payload for completeness."""
@@ -142,6 +183,46 @@ class NewsItem(BaseModel):
             attachments=Attachment.list_from_hub(item_id, item.get("attachments")),
             raw=item,
         )
+
+
+class LearnLogEntry(BaseModel):
+    """A normalized Lärlogg entry without unrelated upstream fields."""
+
+    id: str
+    child_ids: list[str]
+    title: str | None = None
+    text: str | None = None
+    last_modified_on: str | None = None
+    attachments: list[Attachment] = Field(default_factory=list)
+    source_type: str = "learnlog"
+    source_reference: str = "/#/learnlog"
+    retrieved_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    @classmethod
+    def from_hub(cls, child_id: str, row: object) -> LearnLogEntry:
+        try:
+            if not isinstance(row, dict):
+                raise ValueError("Not an entry")
+            id_ = row["id"]
+            if isinstance(id_, bool) or not isinstance(id_, (int, str)) or not str(id_).strip():
+                raise ValueError("Missing identity")
+            title, text = row.get("title"), row.get("text")
+            if title is not None and not isinstance(title, str):
+                raise ValueError("Invalid title")
+            if text is not None and not isinstance(text, str):
+                raise ValueError("Invalid text")
+            last_modified_on = row.get("lastModifiedOn")
+            if last_modified_on is not None and not isinstance(last_modified_on, str):
+                raise ValueError("Invalid modification time")
+            return cls(
+                id=str(id_), child_ids=[child_id], title=title, text=text,
+                last_modified_on=last_modified_on,
+                attachments=Attachment.list_from_learnlog(str(id_), row.get("attachments")),
+            )
+        except (ValueError, TypeError, KeyError):
+            raise UnexpectedInfoMentorResponse(
+                "Lärlogg entry had invalid fields; values withheld."
+            ) from None
 
 
 class Notification(BaseModel):
@@ -175,6 +256,59 @@ class Notification(BaseModel):
             notification_type=_string_or_none(row.get("type")),
             source_reference=_string_or_none(row.get("url")),
         )
+
+
+class Message(BaseModel):
+    """Plain-text content of a message linked from one child's notification."""
+
+    id: str
+    child_id: str
+    notification_id: str
+    subject: str | None = None
+    body: str
+    sender: str | None = None
+    sent_at: str | None = None
+    context_type: str | None = None
+    source_type: str = "message"
+    source_reference: str
+    retrieved_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    @classmethod
+    def from_hub(
+        cls, child_id: str, notification_id: str, message_id: str, row: object,
+    ) -> Message:
+        try:
+            if not isinstance(row, dict):
+                raise ValueError("Not a message")
+            returned_id = row["id"]
+            if (
+                isinstance(returned_id, bool)
+                or not isinstance(returned_id, (int, str))
+                or str(returned_id) != message_id
+            ):
+                raise ValueError("Message identity mismatch")
+            body = row["messageBodyPlainText"]
+            if not isinstance(body, str):
+                raise ValueError("Missing plain-text body")
+            sender = row.get("sentUser")
+            return cls(
+                id=message_id,
+                child_id=child_id,
+                notification_id=notification_id,
+                subject=_string_or_none(row.get("messageSubject")),
+                body=body,
+                sender=(
+                    _string_or_none(sender.get("displayName"))
+                    if isinstance(sender, dict) else None
+                ),
+                sent_at=_string_or_none(row.get("timeSent")),
+                context_type=_string_or_none(row.get("messageContextTypeTitle")),
+                source_reference=f"/#/message/show/{message_id}",
+            )
+        except (ValueError, TypeError, KeyError):
+            raise UnexpectedInfoMentorResponse(
+                "Message response did not match the requested message; values withheld."
+            ) from None
 
 
 class CalendarEntry(BaseModel):

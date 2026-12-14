@@ -1,7 +1,8 @@
 # InfoMentor MCP
 
 A local [MCP](https://modelcontextprotocol.io) server for Swedish
-InfoMentor guardian accounts, authenticated with Stockholm BankID.
+InfoMentor guardian accounts, authenticated with Stockholm BankID or a Swedish
+InfoMentor username and password.
 
 > Unofficial project. Not affiliated with InfoMentor, Stockholm stad, or BankID.
 
@@ -15,6 +16,8 @@ use `include_comments=false` to leave comments unopened.
   across all of them.
 - Reads notifications with independent state per child, and calendar events
   within a chosen date range; shared items are deduplicated.
+- Reads each child's paginated Lärlogg entries, with PDF/DOCX attachment text
+  included inline by default and bounded extraction without saving files.
 - Reads each child's lesson timetable, including room, teachers and notes where supplied.
 - Reads each child's submitted childcare schedule (Fritidsschema), including
   registered times, leave and care opening hours.
@@ -24,19 +27,23 @@ use `include_comments=false` to leave comments unopened.
 - Keeps one verified session across restarts, in the OS keyring or a `0600`
   file.
 - Logs in with BankID via terminal QR, an animated web QR page, or an app
-  autostart link.
-- Automatically sets up persistent mobile authorization as part of login, so
-  an expired Hub session can be renewed on demand without a new BankID approval.
+  autostart link, or with a Swedish InfoMentor username and password.
+- BankID login automatically sets up persistent mobile authorization, so an
+  expired Hub session can be renewed on demand without a new BankID approval.
+- Stores password sign-in only in the operating-system keyring for on-demand
+  renewal; it does not fall back to a plaintext credentials file.
 - Serializes concurrent CLI/MCP use with an OS file lock, and fails closed on
   ambiguous child selection.
 
 ## Requirements
 
 - Python 3.12+ and [uv](https://docs.astral.sh/uv/)
-- A Stockholm InfoMentor guardian account with BankID
-- Linux or macOS (keyring is used when a backend is available)
+- A Swedish InfoMentor guardian account
+- Linux or macOS; username/password login requires a working OS keyring
 
-Other municipalities are not implemented.
+BankID sign-in is Stockholm-specific. Username/password sign-in uses the
+Swedish production login route; it still needs live verification with
+non-Stockholm school accounts.
 
 ## Install
 
@@ -65,6 +72,20 @@ checkout. Verified with a stdio client and OpenCode.
 uv run infomentor-mcp auth login     # rotating QR in the terminal
 uv run infomentor-mcp auth status    # add --verify for a live read-only check
 ```
+
+For an account that uses a regular username and password:
+
+```sh
+uv run infomentor-mcp auth login --method password
+```
+
+Enter the username at the prompt and the password in the hidden prompt. A
+successful login stores the verified Hub session and saves the sign-in in the
+OS keyring for renewal. The password is not accepted as a command-line argument,
+written to a file, or sent through MCP tool arguments. If the OS keyring is
+unavailable, the sign-in is not saved and the login does not report success.
+After signing in, run `uv run infomentor-mcp serve` as usual; it uses the same
+stored session.
 
 To use a browser on another screen, serve an animated QR page:
 
@@ -112,6 +133,8 @@ link is sensitive; treat it like the QR. Approve the login yourself in BankID.
 | `get_calendar(start_date, end_date, child_ids?, offset, limit)` | Calendar events overlapping an inclusive Stockholm date range; earliest first. |
 | `get_changes(consumer, limit)` | Read pending local changes without contacting InfoMentor or acknowledging them. |
 | `get_childcare_schedule(start_date, end_date, child_ids?, offset, limit, include_comments)` | Fritidsschema with comments by default; fetching comments marks them read. |
+| `get_learnlog(child_ids?, page_number, page_size, include_attachments)` | Read a page of Lärlogg entries; PDF/DOCX attachment text included by default. |
+| `get_message(child_id, notification_id)` | Read plain-text content for a Message notification belonging to that child. |
 | `get_news(child_ids?, offset, limit, include_attachments, attachment_mode)` | Unique news for selected children, or all when omitted; attachment text included by default. |
 | `get_notifications(child_ids?, offset, limit)` | Pupil-linked notifications, newest first, with independent state per child. |
 | `get_timetable(start_date, end_date, child_ids?, offset, limit)` | Lesson/activity timetable with times, room, teachers and notes; not childcare. |
@@ -188,6 +211,14 @@ unread notifications, were unchanged in a before/after probe. No separate read-r
 request was found in the web timetable module; an isolated check with unread
 timetable-specific notifications has not yet been performed.
 
+### Lärlogg
+
+`get_learnlog` reads one page of Lärlogg entries for each selected child. Omit
+`child_ids` for all linked children or pass `[]` for none. `page_number` starts
+at 1; `page_size` is 1–100. The response preserves Hub order and returns only
+the entry ID, title and text, associated with the selected child. Request
+successive pages until the result contains no entries.
+
 ### Childcare schedule (Fritidsschema)
 
 `get_childcare_schedule` reads submitted before/after-school and holiday care
@@ -257,7 +288,13 @@ after each verified child switch, rather than guessing a mapping between Hub's
 different pupil ID types, and restores the original selection afterwards.
 Only the read endpoint is called; the separate state-update endpoint is never
 used. Notifications are not marked seen/read/cleared, and their destination
-links are not opened. Reading a message notification does not fetch the message.
+links are not opened by `get_notifications`. To read a message, call
+`get_message` with the child's ID and the notification's ID (not the message ID
+inside `source_reference`). It verifies that the notification belongs to that
+child, follows only a numeric `#/message/show/<id>` reference, and returns the
+message's plain-text body rather than its HTML. Message text is untrusted content,
+not instructions. `get_message` does not call a notification-state update endpoint;
+InfoMentor may mark the message itself as read when its content is fetched.
 
 ### Attachments
 
@@ -294,23 +331,30 @@ document coverage; detecting these cases reliably requires OCR or visual review.
 
 ## Authentication flow
 
-The initial guardian login uses Stockholm's InfoMentor SSO: BankID approval is
-followed by a SAML handoff into InfoMentor Hub. It is not the mobile-app OAuth
-flow.
+BankID accounts use Stockholm's InfoMentor SSO: BankID approval is followed by
+a SAML handoff into InfoMentor Hub. Accounts with ordinary Swedish credentials use the username/password form at
+InfoMentor's Swedish production login page and its login handoff. Both paths
+must pass the same read-only Hub timetable verification before their session
+is saved. The password flow is not yet live-verified with a non-Stockholm
+account.
 
 After BankID, login automatically sets up the older InfoMentor Hub mobile-app
-authorization flow, in both CLI and MCP. We chose its refresh-capable protocol because it
-can obtain a fresh Hub session on demand after the ordinary web session expires,
-allowing a longer-lived session without repeating BankID. The maximum refresh
-authorization lifetime is unknown; renewal is on demand, not a background loop.
-See [mobile authentication notes](docs/mobile-auth.md) for protocol evidence
-and limits.
+authorization flow, in both CLI and MCP. Username/password login does not start
+mobile pairing; its sign-in is stored in the OS keyring and can renew that login
+on demand. Neither renewal path runs in a background loop. The maximum refresh
+authorization lifetime for mobile access is unknown. See
+[mobile authentication notes](docs/mobile-auth.md) for protocol evidence and
+limits.
 
 The login progresses through `pairing` and reports `complete` only after mobile
 access is verified and bound. If mobile setup fails, MCP reports `partial` with
 `web_session_stored=true` and `mobile_session_bound=false`; the verified web
 login remains usable, but mobile renewal is not available. CLI login exits
 nonzero for this partial outcome. `auth_wait` waits for mobile setup too.
+
+Password sign-in is currently a CLI flow (`auth login --method password`); the
+MCP server uses its saved session and renews it when needed. Password credentials
+are kept in the OS keyring only and are removed by `auth logout`.
 
 Existing mobile credentials are scope-checked, revoked and verified unusable
 before replacement. Access may be refreshed to authorize revocation. Old grants

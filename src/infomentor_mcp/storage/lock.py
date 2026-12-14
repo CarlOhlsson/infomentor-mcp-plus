@@ -1,9 +1,8 @@
 """Reentrant thread/process locking for the local guardian session."""
-
 from __future__ import annotations
 
 import asyncio
-import fcntl
+import errno
 import os
 import threading
 import time
@@ -11,20 +10,60 @@ from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import ClassVar
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+
+def _open_lock_file(path: Path) -> int:
+    flags = os.O_CREAT | os.O_RDWR
+    if os.name == "nt":
+        # The file inherits the Windows directory ACL.
+        return os.open(path, flags | os.O_BINARY, 0o600)
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _try_lock(fd: int) -> None:
+    if os.name != "nt":
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return
+    os.lseek(fd, 0, os.SEEK_SET)
+    try:
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    except OSError as exc:
+        if exc.errno == errno.EACCES:
+            raise BlockingIOError(exc.errno, exc.strerror) from exc
+        raise
+
+
+def _unlock(fd: int) -> None:
+    if os.name == "nt":
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
 
 class SessionLockTimeout(Exception):
     """Another local operation held the shared session lock too long."""
 
 
 class SessionLock:
-    """Hold a permanent lock-file inode; the OS releases flock on process exit."""
+    """Coordinate access through a persistent lock file."""
 
     _shared: ClassVar[dict[Path, SessionLock]] = {}
     _shared_guard: ClassVar[threading.Lock] = threading.Lock()
 
     @classmethod
     def shared(cls, path: Path) -> SessionLock:
-        """Share one reentrant mutex across all stores for the same on-disk lock."""
+        """Share one reentrant mutex across stores for the same lock path."""
         with cls._shared_guard:
             if path not in cls._shared:
                 cls._shared[path] = cls(path)
@@ -50,15 +89,11 @@ class SessionLock:
                 finally:
                     self._depth -= 1
                 return
-
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            descriptor = os.open(
-                self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600
-            )
-            os.fchmod(descriptor, 0o600)
+            descriptor = _open_lock_file(self.path)
             while True:
                 try:
-                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    _try_lock(descriptor)
                     break
                 except BlockingIOError:
                     if time.monotonic() >= deadline:
@@ -69,37 +104,41 @@ class SessionLock:
                 yield
             finally:
                 self._depth = 0
+                _unlock(descriptor)
         finally:
-            if descriptor is not None:
-                os.close(descriptor)
-            self._thread_lock.release()
+            try:
+                if descriptor is not None:
+                    os.close(descriptor)
+            finally:
+                self._thread_lock.release()
 
     @asynccontextmanager
     async def acquire_async(self, timeout: float = 30.0):
-        """A separate flock descriptor, never a thread-owned RLock across awaits.
+        """Use a separate descriptor without holding a thread lock across awaits.
 
         This lock is intentionally not reentrant. Callers use the store's
-        unlocked persistence primitives while holding it; sync operations in
-        other tasks/threads/processes still contend on the same inode.
+        unlocked persistence primitives while holding it. Sync operations
+        and other processes contend on the same lock file.
         """
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        descriptor = os.open(
-            self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600
-        )
+        descriptor = _open_lock_file(self.path)
         try:
-            os.fchmod(descriptor, 0o600)
-            deadline = asyncio.get_running_loop().time() + timeout
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + timeout
             while True:
                 try:
-                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    _try_lock(descriptor)
                     break
                 except BlockingIOError:
-                    if asyncio.get_running_loop().time() >= deadline:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
                         raise SessionLockTimeout(
                             "Session is busy; retry after the current operation."
                         ) from None
-                    await asyncio.sleep(0.05)
-            yield
+                    await asyncio.sleep(min(0.05, remaining))
+            try:
+                yield
+            finally:
+                _unlock(descriptor)
         finally:
             os.close(descriptor)
-

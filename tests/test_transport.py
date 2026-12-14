@@ -48,6 +48,21 @@ def test_empty_hub_response_is_expired_session(httpx_mock) -> None:
     client.close()
 
 
+def test_get_handles_auth_redirect_and_passes_query_parameters(httpx_mock) -> None:
+    httpx_mock.add_response(
+        method="GET",
+        url="https://hub.infomentor.se/learnlog/learnlog/getlearnlogs?pageNumber=2",
+        status_code=302,
+        headers={"location": "https://sso.infomentor.se/login.ashx"},
+    )
+    client = HubTransport()
+    try:
+        with pytest.raises(AuthenticationExpiredError, match="host: sso.infomentor.se"):
+            client.get("/learnlog/learnlog/getlearnlogs", params={"pageNumber": 2})
+    finally:
+        client.close()
+
+
 def test_hub_login_redirect_is_expired_session(httpx_mock) -> None:
     httpx_mock.add_response(
         method="POST",

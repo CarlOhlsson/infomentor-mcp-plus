@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from infomentor_mcp.auth.mobile import MobileAuthorization
+from infomentor_mcp.auth.password import PasswordLogin
 from infomentor_mcp.auth.saml import SamlFlow
 from infomentor_mcp.errors import AuthenticationExpiredError, InfoMentorError
 from infomentor_mcp.hub.transport import HubTransport
+from infomentor_mcp.storage.login_credentials import LoginCredentialStore
 from infomentor_mcp.storage.session import AuthSession, SessionStore
 
 
@@ -27,6 +29,15 @@ class Renewal:
                 raise InfoMentorError(
                     "Cannot read or persist mobile authorization; details withheld."
                 ) from None
+        if current.auth_method == "password":
+            credentials = LoginCredentialStore().load()
+            if credentials is None:
+                raise AuthenticationExpiredError(
+                    "Stored password sign-in is missing; run auth login --method password."
+                )
+            renewed = PasswordLogin().renew(credentials)
+            self.store.save(renewed)
+            return renewed
         with HubTransport(current.stockholm_sso_only()) as sso:
             if not SamlFlow(sso, emit_diagnostics=False).resume_stockholm_sso():
                 raise AuthenticationExpiredError(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Callable
 from io import BytesIO
 from pathlib import PurePath
 from zipfile import ZipFile
@@ -14,7 +15,7 @@ from pypdf import PdfReader
 
 from infomentor_mcp.errors import AuthenticationExpiredError
 from infomentor_mcp.hub.transport import HUB_ORIGIN, HubTransport
-from infomentor_mcp.models import Attachment, NewsItem
+from infomentor_mcp.models import Attachment, LearnLogEntry, NewsItem
 
 # Parser diagnostics can contain document fragments; never log school content.
 logging.getLogger("pypdf").setLevel(logging.CRITICAL)
@@ -42,6 +43,16 @@ class AttachmentReader:
 
     def enrich(self, items: list[NewsItem]) -> None:
         """Replace available attachments of the currently selected pupil's items with text."""
+        self._enrich(items, self.read)
+
+    def enrich_learnlog(self, items: list[LearnLogEntry]) -> None:
+        """Replace available Lärlogg attachments with bounded inline text."""
+        self._enrich(items, self.read_learnlog)
+
+    def _enrich(
+        self, items: list[NewsItem | LearnLogEntry],
+        read: Callable[[str, Attachment], Attachment],
+    ) -> None:
         for item in items:
             for index, attachment in enumerate(item.attachments):
                 if attachment.status != "available":
@@ -58,7 +69,7 @@ class AttachmentReader:
                     )
                 else:
                     self.included.add(attachment.id)
-                    result = self.read(item.id, attachment)
+                    result = read(item.id, attachment)
                     self.cache[attachment.id] = result.model_copy(deep=True)
                 if result.text:
                     result.truncated |= len(result.text) > self.remaining
@@ -67,6 +78,17 @@ class AttachmentReader:
                 item.attachments[index] = result
 
     def read(self, news_id: str, attachment: Attachment) -> Attachment:
+        return self._read(news_id, attachment, "NewsItem", "ModuleType", "ConnectionId")
+
+    def read_learnlog(self, learnlog_id: str, attachment: Attachment) -> Attachment:
+        return self._read(
+            learnlog_id, attachment, "LearnLogAttachment", "moduleType", "connectionId",
+        )
+
+    def _read(
+        self, source_id: str, attachment: Attachment, module_type: str,
+        module_type_key: str, connection_id_key: str,
+    ) -> Attachment:
         result = attachment.model_copy(deep=True)
         if not (result.name or "").lower().endswith((".pdf", ".docx")):
             result.status = "unsupported_type"
@@ -76,7 +98,10 @@ class AttachmentReader:
         try:
             with self.transport.client.stream(
                 "GET", HUB_ORIGIN + path,
-                params={"api": "IM2", "ModuleType": "NewsItem", "ConnectionId": news_id},
+                params={
+                    "api": "IM2", module_type_key: module_type,
+                    connection_id_key: source_id,
+                },
             ) as response:
                 if response.status_code == 401 or response.is_redirect:
                     raise AuthenticationExpiredError("Attachment request requires authentication.")
